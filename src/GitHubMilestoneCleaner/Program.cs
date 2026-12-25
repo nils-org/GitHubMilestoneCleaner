@@ -1,4 +1,5 @@
 ﻿using GitHubMilestoneCleaner.Commands;
+using GitHubMilestoneCleaner.Engines;
 using Spectre.Console;
 using Spectre.Console.Cli;
 
@@ -7,7 +8,22 @@ app.Configure(c =>
 {
     c.SetExceptionHandler((ex, _) =>
         {
-            AnsiConsole.WriteException(ex, ExceptionFormats.ShortenEverything);
+            if (ex is GitHubAdapter.ExecutionAbortedException aborted)
+            {
+                // the reason was already reported.
+                return aborted.Reason;
+            }
+
+            try
+            {
+                AnsiConsole.WriteException(ex, ExceptionFormats.ShortenEverything);
+            }
+            catch
+            {
+                // the formatter of Spectre.Console might fail on some stack traces.
+                System.Console.Error.WriteLine(ex.ToString());
+            }
+
             return -99;
         });
     c.AddCommand<CleanVersionBumpsCommand>("version-bumps")

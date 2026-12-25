@@ -1,6 +1,8 @@
 ﻿using System;
+using System.Net.Http;
 using System.Threading;
 using System.Threading.Tasks;
+using GitHubMilestoneCleaner.Engines;
 using Octokit;
 using Polly;
 using Polly.Retry;
@@ -14,6 +16,7 @@ public static class GitHubClientExtensions
     private static readonly AsyncRetryPolicy Retry = 
         Policy
             .Handle<ApiException>()
+            .Or<HttpRequestException>() // e.g. stale keep-alive connections
             .WaitAndRetryAsync(
                 10,
                 (_, exception, _) =>
@@ -26,19 +29,36 @@ public static class GitHubClientExtensions
                                 : 30,
                         RateLimitExceededException ex2 => 
                             (ex2.Reset - DateTimeOffset.Now).TotalSeconds * 1.5,
+                        HttpRequestException => 2,
                         _ => 30,
                     };
 
                     return TimeSpan.FromSeconds(secondsToWait);
                 },
-                (ex, _, _, ctx) =>
+                (ex, wait, retryCount, ctx) =>
                 {
                     var cancellationTokenSource = (CancellationTokenSource)ctx[CancellationTokenSourceKey];
-                    if (ex is Octokit.NotFoundException)
+                    var isFatal = ex is NotFoundException
+                        or AuthorizationException
+                        or ForbiddenException and not (AbuseException or RateLimitExceededException);
+                    if (isFatal)
                     {
-                        AnsiConsole.MarkupLine($"[red]{ex.GetType().Name}: {ex.Message}[/]");
+                        AnsiConsole.MarkupLine($"[red]{ex.GetType().Name}: {ex.Message.EscapeMarkup()}[/]");
+                        if (ex is ApiException { HttpResponse: not null } apiEx &&
+                            apiEx.HttpResponse.Headers.TryGetValue("X-Accepted-GitHub-Permissions", out var permissions))
+                        {
+                            AnsiConsole.MarkupLine($"[red]Required permissions: {permissions.EscapeMarkup()}[/]");
+                        }
+
                         cancellationTokenSource.Cancel();
+                        return Task.CompletedTask;
                     }
+
+                    var message = ex.InnerException != null
+                        ? $"{ex.Message} ({ex.InnerException.Message})"
+                        : ex.Message;
+                    AnsiConsole.MarkupLine(
+                        $"[grey]Retry {retryCount} in {wait.TotalSeconds:0}s after {ex.GetType().Name}: {message.EscapeMarkup()}[/]");
 
                     return Task.CompletedTask;
                 });
@@ -53,9 +73,17 @@ public static class GitHubClientExtensions
         {
             { CancellationTokenSourceKey, cancellationTokenSource }, 
         };
-        return await Retry.ExecuteAsync(
-            async (_, _) => await operation(trappedClient),
-            policyContext,
-            cancellationTokenSource.Token);
+        try
+        {
+            return await Retry.ExecuteAsync(
+                async (_, _) => await operation(trappedClient),
+                policyContext,
+                cancellationTokenSource.Token);
+        }
+        catch (OperationCanceledException) when (cancellationTokenSource.IsCancellationRequested)
+        {
+            // a fatal error was already reported in the retry-handler.
+            throw new GitHubAdapter.ExecutionAbortedException(3);
+        }
     }
 }
